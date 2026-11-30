@@ -28,11 +28,11 @@ export interface Deps {
   fields: (projectId: string) => Promise<Field[]>;
   forget: (projectId: string) => void;
   lookup: (repo: string, number: number) => Promise<{ item: Item; projectItems: { id: string; projectId: string }[] }>;
-  checkout: (repo: string) => Promise<{ projectId: string; path: string; hostId: string } | null>;
+  checkout: (repo: string, clone: boolean) => Promise<{ projectId: string; path: string; hostId: string } | null>;
   agentFor: (target: { ref: string; branches: string[] }) => Promise<string | null>;
   moveToInProgress: (projectId: string, itemId: string) => Promise<string | null>;
   section: (stream: string | null, projectId: string) => Promise<string | undefined>;
-  models: () => Promise<{ reviewer: { providerId?: string; model?: string }; implementer: { providerId?: string; model?: string } }>;
+  models: (boardId: string | null) => Promise<{ reviewer: { providerId?: string; model?: string }; implementer: { providerId?: string; model?: string } }>;
 }
 
 export const RUN_CHANGED = "awa-lifecycle";
@@ -65,9 +65,9 @@ export function createEngine(deps: Deps) {
     return next;
   }
 
-  async function definition(repo: string): Promise<{ def: Lifecycle; projectId: string; hostId: string }> {
-    const checkout = await deps.checkout(repo);
-    if (checkout === null) throw new Error(`No bb project has ${repo} checked out, so there is no ${LIFECYCLE_FILE} to read`);
+  async function definition(repo: string, clone = false): Promise<{ def: Lifecycle; projectId: string; hostId: string }> {
+    const checkout = await deps.checkout(repo, clone);
+    if (checkout === null) throw new Error(`${repo} is not cloned yet, so its ${LIFECYCLE_FILE} cannot be read. Continue with agent on any of its issues, or run bb awa stage start, and Awa clones it.`);
     const text = await readFile(join(checkout.path, LIFECYCLE_FILE), "utf8").catch(() => null);
     if (text === null) throw new Error(`${repo} has no ${LIFECYCLE_FILE}; the lifecycle is defined there`);
     return { def: parseLifecycle(text), projectId: checkout.projectId, hostId: checkout.hostId };
@@ -139,7 +139,7 @@ export function createEngine(deps: Deps) {
       return { ...run, implementer: threadId };
     }
     const { projectId, hostId } = await definition(run.repo);
-    const { implementer: model } = await deps.models();
+    const { implementer: model } = await deps.models(run.projectId);
     const thread = await bb.sdk.threads.spawn({
       projectId,
       environment: def.workspace === "worktree" ? { type: "host", hostId, workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } } : { type: "project-default" },
@@ -157,7 +157,7 @@ export function createEngine(deps: Deps) {
       return run;
     }
     const { projectId } = await definition(run.repo);
-    const { reviewer: model } = await deps.models();
+    const { reviewer: model } = await deps.models(run.projectId);
     const implementerThread = run.implementer === null ? null : await bb.sdk.threads.get({ threadId: run.implementer }).catch(() => null);
     const environmentId = implementerThread?.environmentId ?? null;
     const thread = await bb.sdk.threads.spawn({
@@ -238,9 +238,9 @@ export function createEngine(deps: Deps) {
     const r = ref(repo, number);
     return serial(r, async () => {
       if ((await load(r)) !== null) throw new Error(`${r} is already in the lifecycle`);
-      const { def } = await definition(repo);
       const { item, projectItems } = await deps.lookup(repo, number);
       if (item.kind !== "issue") throw new Error(`${r} is not an issue`);
+      const { def } = await definition(item.repo ?? repo, true);
       if (item.state !== "open") throw new Error(`${r} is closed`);
       if (def.parentsOnly && item.subIssues === null) throw new Error(`${r} has no sub-issues; the lifecycle is for parent issues`);
       const projectItem = projectItems.find((p) => p.projectId === projectId) ?? projectItems[0] ?? null;

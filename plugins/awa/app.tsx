@@ -21,6 +21,41 @@ function defined<T extends Record<string, unknown>>(input: T): T {
   return Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) as T;
 }
 
+function ProviderSelect({ projectId, onError }: { projectId: string; onError: (cause: unknown) => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [state, setState] = useState<{ providerId: string | null; choices: { id: string; name: string }[] } | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    setState(null);
+    rpc.call("provider", { projectId }).then(setState, onError);
+  }, [rpc, projectId, onError]);
+  if (state === null) return null;
+  return (
+    <select
+      aria-label="Agent provider"
+      title="The agent that threads started from this project use"
+      className="h-8 cursor-pointer rounded-md border border-border bg-transparent px-2 text-xs text-muted-foreground"
+      value={state.providerId ?? ""}
+      disabled={saving}
+      onChange={(e) => {
+        const providerId = e.target.value === "" ? null : e.target.value;
+        setSaving(true);
+        rpc
+          .call("setProvider", { projectId, providerId })
+          .then(() => setState((s) => s && { ...s, providerId }), onError)
+          .finally(() => setSaving(false));
+      }}
+    >
+      <option value="">Agents: bb default</option>
+      {state.choices.map((c) => (
+        <option key={c.id} value={c.id}>
+          Agents: {c.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function WorkspaceSelect({ value, onChange }: { value: WorkspaceType; onChange: (value: WorkspaceType) => void }) {
   return (
     <select
@@ -786,6 +821,7 @@ function ProjectsPage() {
             <Icon name="ExternalLink" className="size-3.5" />
           </a>
         ) : null}
+        {board?.project ? <ProviderSelect projectId={board.project.id} onError={report} /> : null}
         <div className="ml-auto flex items-center gap-1">
           {source !== SEARCH ? (
             <>
