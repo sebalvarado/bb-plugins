@@ -7,7 +7,7 @@ const def = parseLifecycle(readFileSync(new URL("./lifecycle.example.json", impo
 const NOW = "2026-11-14T05:00:00.000Z";
 
 function started(): Run {
-  return begin(def, { ref: "example/repo#3", repo: "example/repo", number: 3, title: "Epic: Move money", projectId: "P", itemId: "I", pr: null, implementer: null, reviewer: null }, NOW).run;
+  return begin(def, { ref: "example/repo#3", repo: "example/repo", number: 3, title: "Epic: Check out", projectId: "P", itemId: "I", pr: null, implementer: null, reviewer: null }, NOW).run;
 }
 
 function walk(run: Run, ...events: Event[]) {
@@ -94,10 +94,10 @@ test("ready to merge ends only with the merge, and sending it back reopens the f
 });
 
 test("a blocked agent stops the run where it was, and resuming picks that stage up again", () => {
-  const blocked = transition(def, started(), { type: "blocked", note: "which red goes first?" }, NOW);
+  const blocked = transition(def, started(), { type: "blocked", note: "which provider goes first?" }, NOW);
   assert.equal(blocked.run.stage, NEEDS_YOU);
   assert.equal(blocked.run.stoppedAt, "triage");
-  assert.match(blocked.run.history.at(-1)!.note, /which red goes first/);
+  assert.match(blocked.run.history.at(-1)!.note, /which provider goes first/);
   assert.equal(transition(def, blocked.run, { type: "resume" }, NOW).run.stage, "triage");
   assert.throws(() => transition(def, blocked.run, { type: "resume", to: "monitoring" }, NOW), /no stage/);
 });
@@ -115,7 +115,7 @@ test("each stage's prompt carries its instructions and the exact command to repo
   const run = started();
   const atPr = walk(run, done(), done(), { type: "approve" }, done()).run;
   const prompt = stagePrompt(def, atPr, stage(def, "pull-request")!, "");
-  assert.match(prompt, /^Lifecycle of example\/repo#3: Epic: Move money\nStage 5 of 9: Pull request/);
+  assert.match(prompt, /^Lifecycle of example\/repo#3: Epic: Check out\nStage 5 of 9: Pull request/);
   assert.match(prompt, /epic-tracking and pr-description-writer/);
   assert.match(prompt, /stage done example\/repo#3 --summary "[^"]+" --pr <number>/);
   const review = stagePrompt(def, { ...atPr, pr: 40 }, stage(def, "review")!, "");

@@ -768,7 +768,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb awa stage stop <owner/repo#n>",
     "",
     "<project> is a number (owner/number when two owners share it), or part of the title.",
-    'A filter is free text plus qualifiers: status:ready epic:"move money" label:bug assignee:@me is:open has:agent no:assignee -label:epic',
+    'A filter is free text plus qualifiers: status:ready epic:"check out" label:bug assignee:@me is:open has:agent no:assignee -label:epic',
   ].join("\n");
 
   async function resolveProject(text: string): Promise<Project> {

@@ -11,6 +11,7 @@ Plugins for bb. Read the `bb-plugin-authoring` skill before you change one; the 
 ## Rules
 
 - **A plugin knows no particular project.** Anything specific to a repository (its stages, its checks, its names) is read from that repository, such as `.bb/lifecycle.json`, never written into the plugin.
+- **Awa works for any repository and board.** Veinte is where it is tested, not what it is for: no Veinte repo, board, field, epic or stage appears in Awa's code, defaults, prompts or examples. When Awa meets something a new user would hit (a repo with no checkout, a board without its fields), Awa sets it up or says how, rather than relying on a one-off fix on one machine.
 - **Run only in checkouts bb knows.** Take a path from the RPC, check that it is one of the project's checkouts, and never pass it to a shell.
 - **The frontend imports only `@get-bb/plugin-sdk/app` as a value.** A git install builds without `devDependencies`, and bb provides only the app entry at runtime; take anything else from `@get-bb/plugin-sdk` with `import type`. The server entry may import it.
 - Use pnpm. Commit `pnpm-lock.yaml`, and approve any dependency install script in `pnpm-workspace.yaml` (`pnpm approve-builds`); `node_modules/` and `dist/` stay out of git.

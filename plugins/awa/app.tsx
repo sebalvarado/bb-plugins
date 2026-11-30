@@ -856,7 +856,7 @@ function ProjectsPage() {
               runSearch();
             }}
           >
-            <Input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder='GitHub search: is:open label:bug "llave"' className="h-8 text-sm" aria-label="GitHub search" />
+            <Input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder='GitHub search: is:open label:bug "refund"' className="h-8 text-sm" aria-label="GitHub search" />
             <Button type="submit" size="sm" disabled={loading}>
               Search
             </Button>
@@ -867,7 +867,7 @@ function ProjectsPage() {
             <Input
               value={view.filters.query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder='Filter: text, status:ready, epic:"move money", label:bug, assignee:@me, is:open, no:agent'
+              placeholder='Filter: text, status:ready, epic:"check out", label:bug, assignee:@me, is:open, no:agent'
               className="h-8 pl-8 text-sm"
               aria-label="Filter"
             />
