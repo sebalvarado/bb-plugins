@@ -12,6 +12,7 @@ bb awa projects                                   # owner/number, item count, ti
 bb awa items <project> --filter "<query>"         # a project's items, filtered
 bb awa continue <owner/repo#n>... --project <project> [--worktree|--checkout]
 bb awa stage show <owner/repo#n>                  # a parent issue's lifecycle stage, threads and history
+bb awa provider <project> [<provider>|default]    # the agent provider threads from a project start with
 ```
 
 `<project>` is its number, `owner/number` when two owners use the same number, or part of its title. Every command takes `--json`.
@@ -27,7 +28,7 @@ Free text matches the title, number, body, labels, assignees and field values. Q
 
 ## Continue
 
-For each issue (at most 10 at a time): if a bb thread already worked on it, that thread gets a message to catch up on the issue and carry on, queued after its current turn if it is still running. Otherwise a new thread starts in the bb project that has the repository checked out, told the issue, its board fields, its parent epic and any pull request already open. It works in a new worktree of its own, started from the open pull request's branch if there is one and from the default branch otherwise, so two agents never edit the same files; `--checkout` puts it in the project's main checkout instead. The thread is titled `#<n> <title>` and filed in bb's thread list under a section named after its bb project and the issue's epic, such as `acme · Check out`; `bb awa organize` files the plugin's earlier threads the same way. Then, if the issue is on the project and its Status is before In progress, it moves to In progress.
+For each issue (at most 10 at a time): if a bb thread already worked on it, that thread gets a message to catch up on the issue and carry on, queued after its current turn if it is still running. Otherwise a new thread starts in the bb project that has the repository checked out (Awa clones it and adds the project when none has it), with the project's agent provider if one is set, told the issue, its board fields, its parent epic and any pull request already open. It works in a new worktree of its own, started from the open pull request's branch if there is one and from the default branch otherwise, so two agents never edit the same files; `--checkout` puts it in the project's main checkout instead. The thread is titled `#<n> <title>` and filed in bb's thread list under a section named after its bb project and the issue's epic, such as `acme · Check out`; `bb awa organize` files the plugin's earlier threads the same way. Then, if the issue is on the project and its Status is before In progress, it moves to In progress.
 
 Starting threads and moving issues on a shared board are visible to everyone. Run `continue` only when the user asked for it.
 

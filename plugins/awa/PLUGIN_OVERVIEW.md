@@ -12,7 +12,7 @@ Awa orchestrates agents from the boards where your team already plans. Find the 
 
 ## How it works
 
-It reads GitHub through the GitHub CLI, so `gh auth status` must pass and the login needs the `project` scope (`gh auth refresh -s project`). Threads start in the bb project whose checkout has the issue's repository as its `origin`, or in the Default project setting. It also finds the threads bb's GitHub plugin started from an issue.
+It reads GitHub through the GitHub CLI, so `gh auth status` must pass and the login needs the `project` scope (`gh auth refresh -s project`). Threads start in the bb project whose checkout has the issue's repository as its `origin` or `upstream`. When no bb project has it, Awa clones it into `~/dev/<owner>/<repo>` (change the folder in the plugin's settings) and adds it as a bb project. Each project can choose the agent provider its threads start with, such as Cursor, from the select next to the project's name; without a choice, threads use bb's default. It also finds the threads bb's GitHub plugin started from an issue.
 
 ## For agents
 

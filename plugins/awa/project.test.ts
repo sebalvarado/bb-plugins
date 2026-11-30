@@ -12,6 +12,7 @@ import {
   parseFields,
   parseItems,
   parseQuery,
+  githubRepo,
   parseRef,
   sectionName,
   startPrompt,
@@ -191,6 +192,15 @@ test("an issue's agent is looked for on the branches of its open pull requests o
   const merged = issue({ closedByPullRequestsReferences: { nodes: [{ number: 41, url: "u", state: "MERGED", isDraft: false, headRefName: "old" }] } });
   assert.deepEqual(agentTarget(merged)?.branches, []);
   assert.equal(agentTarget(parseItems([{ id: "d", content: { __typename: "DraftIssue", title: "x" } }])[0]), null);
+});
+
+test("a git remote names its GitHub repository, lowercased", () => {
+  assert.equal(githubRepo("git@github.com:Example/Repo.git\n"), "example/repo");
+  assert.equal(githubRepo("https://github.com/example/repo"), "example/repo");
+  assert.equal(githubRepo("https://github.com/example/my.repo.git/"), "example/my.repo");
+  assert.equal(githubRepo("https://gitlab.com/example/repo.git"), null);
+  assert.equal(githubRepo("https://evilgithub.com/example/repo.git"), null);
+  assert.equal(githubRepo(""), null);
 });
 
 test("an issue reference reads as owner/repo#n or as its GitHub URL", () => {
