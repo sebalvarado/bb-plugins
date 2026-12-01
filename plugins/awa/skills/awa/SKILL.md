@@ -37,8 +37,10 @@ Starting threads and moving issues on a shared board are visible to everyone. Ru
 A parent issue can go through the stages in the repository's `.bb/lifecycle.json`: triage, plan, the maintainer's approval of the plan, build, pull request, review, address review, and ready to merge, which ends when the maintainer merges. Each stage's prompt names the command that reports it. A thread working a stage reports only that:
 
 ```sh
-bb awa stage done <owner/repo#n> --summary "<what was done>" [--pr <n>] [--must <open must findings>]
-bb awa stage blocked <owner/repo#n> --reason "<what is needed>"
+bb awa stage done <owner/repo#n> --stage <id> --summary "<what was done>" [--pr <n>] [--must <open must findings>]
+bb awa stage blocked <owner/repo#n> --stage <id> --reason "<what is needed>"
 ```
 
-Approving, sending back, resuming and stopping are the maintainer's, from the Awa page or `stage approve|back|resume|stop`. An agent never runs them.
+`--stage` names the stage being reported, so a report that arrives after the maintainer moved the epic is refused rather than finishing the wrong stage. Either of the lifecycle's threads, its implementer or its reviewer, may report a stage, but only the reviewer reports the review. An epic can span several pull requests: `--pr <n>` on `done` makes that one the epic's pull request from then on, and a pull request merged after the lifecycle began counts as finished work.
+
+Approving, sending back, resuming, moving and stopping are the maintainer's, from the Awa page or `stage approve|back|resume|move|stop`. `stage move <owner/repo#n> --to <stage id> [--new-reviewer]` jumps to any stage, from any stage; `--new-reviewer` starts the review with a fresh reviewer thread. An agent never runs them, even when asked to in a thread.

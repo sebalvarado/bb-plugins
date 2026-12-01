@@ -5,7 +5,9 @@ import { z } from "zod";
 import {
   LIFECYCLE_FILE,
   NEEDS_YOU,
+  authorize,
   begin,
+  mergedDuring,
   boardOptions,
   checks,
   parseLifecycle,
@@ -46,6 +48,7 @@ const COLORS: Record<string, string> = { work: "BLUE", gate: "YELLOW", review: "
 const prSchema = z.object({
   state: z.string(),
   isDraft: z.boolean(),
+  mergedAt: z.string().nullable().default(null),
   url: z.string(),
   statusCheckRollup: z.array(z.record(z.string(), z.unknown())).nullable().default([]),
   commits: z.array(z.object({ committedDate: z.string() })).default([]),
@@ -192,7 +195,7 @@ export function createEngine(deps: Deps) {
   }
 
   async function pullRequest(repo: string, number: number) {
-    const raw = await deps.gh(["pr", "view", String(number), "-R", repo, "--json", "state,isDraft,url,statusCheckRollup,commits"]);
+    const raw = await deps.gh(["pr", "view", String(number), "-R", repo, "--json", "state,isDraft,mergedAt,url,statusCheckRollup,commits"]);
     return prSchema.parse(JSON.parse(raw));
   }
 
@@ -205,7 +208,8 @@ export function createEngine(deps: Deps) {
     if (!needsPr) return;
     if (pr === null || pr === undefined) throw new Error(`${current.name} needs the pull request: --pr <number>`);
     const info = await pullRequest(run.repo, pr);
-    if (info.state !== "OPEN") throw new Error(`Pull request #${pr} is ${info.state.toLowerCase()}, not open`);
+    if (info.state === "CLOSED") throw new Error(`Pull request #${pr} was closed without merging; name the pull request that carries the work: --pr <number>`);
+    if (info.state === "MERGED" && !mergedDuring(run, info)) throw new Error(`Pull request #${pr} was merged before this lifecycle began; name the pull request that carries this work: --pr <number>`);
     if (current.kind === "review") {
       const [reviews, comments] = await Promise.all([
         deps.gh(["api", `repos/${run.repo}/pulls/${pr}/reviews`, "--paginate", "--jq", "[.[].submitted_at]"]),
@@ -215,6 +219,7 @@ export function createEngine(deps: Deps) {
       if (!times.some((t) => t !== null && later(t, run.stageStartedAt))) throw new Error(`Post the review on pull request #${pr} first; nothing was posted there since this stage began`);
       return;
     }
+    if (info.state === "MERGED") return;
     if (info.isDraft) throw new Error(`Pull request #${pr} is still a draft; mark it ready once its checks pass`);
     const state = checks((info.statusCheckRollup ?? []) as Rollup[]);
     if (state === "failing") throw new Error(`Pull request #${pr} has failing checks; fix them before reporting`);
@@ -261,21 +266,11 @@ export function createEngine(deps: Deps) {
       const run = await load(r);
       if (run === null) throw new Error(`${r} is not in the lifecycle`);
       const { def } = await definition(run.repo);
+      authorize(def, run, event, threadId);
       if (event.type === "stop") {
         await bb.storage.kv.delete(key(r));
         bb.realtime.publish(RUN_CHANGED, { ref: r });
         return { run: null, warning: null };
-      }
-      const own = [run.implementer, run.reviewer].filter((t) => t !== null);
-      if ((event.type === "approve" || event.type === "send-back" || event.type === "resume") && threadId !== undefined && own.includes(threadId)) {
-        throw new Error("Gates are the maintainer's: the lifecycle's own threads cannot approve, send back or resume");
-      }
-      if (event.type === "done" || event.type === "blocked") {
-        const current = stage(def, run.stage);
-        const expected = current?.kind === "review" || current?.actor === "reviewer" ? run.reviewer : run.implementer;
-        if (threadId !== undefined && expected !== null && threadId !== expected) {
-          throw new Error(`${stageName(def, run.stage)} belongs to thread ${expected}, not this one`);
-        }
       }
       await verify(def, run, event);
       const { run: next, action } = transition(def, run, event, new Date().toISOString());
@@ -290,7 +285,7 @@ export function createEngine(deps: Deps) {
         const { def } = await definition(run.repo);
         if (stage(def, run.stage)?.requires !== "merged" || run.pr === null) continue;
         const info = await pullRequest(run.repo, run.pr);
-        if (info.state === "MERGED") await act(run.ref, { type: "merged" });
+        if (info.state === "MERGED" && mergedDuring(run, info)) await act(run.ref, { type: "merged" });
       } catch (error) {
         bb.log.warn(`lifecycle sweep, ${run.ref}: ${error instanceof Error ? error.message : String(error)}`);
       }

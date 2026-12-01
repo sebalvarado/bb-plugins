@@ -126,9 +126,10 @@ export type LifecycleView = z.infer<typeof lifecycleSchema>;
 const actSchema = z.object({
   repo: repoSchema,
   number: z.number().int().positive(),
-  action: z.enum(["start", "approve", "send-back", "resume", "stop"]),
+  action: z.enum(["start", "approve", "send-back", "resume", "move", "stop"]),
   note: z.string().max(4000).optional(),
   to: z.string().optional(),
+  newReviewer: z.boolean().optional(),
   projectId: z.string().optional(),
 });
 
@@ -843,6 +844,10 @@ export default async function plugin(bb: BbPluginApi) {
       return engine.act(r, { type: "send-back", note: input.note }, threadId);
     }
     if (input.action === "resume") return engine.act(r, { type: "resume", to: input.to, note: input.note }, threadId);
+    if (input.action === "move") {
+      if (input.to === undefined || input.to === "") throw new Error("Say which stage to move to: --to <stage id>");
+      return engine.act(r, { type: "move", to: input.to, note: input.note, newReviewer: input.newReviewer }, threadId);
+    }
     return engine.act(r, { type: "stop", note: input.note }, threadId);
   }
 
@@ -889,11 +894,12 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb awa stage list                       every issue in the lifecycle and its stage",
     "  bb awa stage show <owner/repo#n>        one issue's stage, threads and history",
     "  bb awa stage start <owner/repo#n> [--project <project>]",
-    '  bb awa stage done <owner/repo#n> --summary "<text>" [--pr <n>] [--must <n>]   an agent finished its stage',
-    '  bb awa stage blocked <owner/repo#n> --reason "<text>"                        an agent needs the maintainer',
+    '  bb awa stage done <owner/repo#n> --stage <id> --summary "<text>" [--pr <n>] [--must <n>]   an agent finished its stage',
+    '  bb awa stage blocked <owner/repo#n> --stage <id> --reason "<text>"                        an agent needs the maintainer',
     '  bb awa stage approve <owner/repo#n> [--note "<text>"]                       the maintainer passes a gate',
     '  bb awa stage back <owner/repo#n> --note "<what to change>"                  the maintainer sends it back',
     '  bb awa stage resume <owner/repo#n> [--to <stage id>] [--note "<text>"]',
+    '  bb awa stage move <owner/repo#n> --to <stage id> [--note "<text>"] [--new-reviewer]   the maintainer moves it to any stage',
     "  bb awa stage stop <owner/repo#n>",
     "",
     "<project> is a number (owner/number when two owners share it), or part of the title.",
@@ -923,7 +929,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "projects", summary: "List every GitHub Project this login can see", usage: "bb awa projects [--json]" },
       { name: "items", summary: "List a project's items, filtered", usage: 'bb awa items <project> [--filter "<query>"] [--json]' },
       { name: "continue", summary: "Continue or start an agent on each issue", usage: "bb awa continue <owner/repo#n>... [--project <project>] [--worktree|--checkout] [--json]" },
-      { name: "stage", summary: "Move a parent issue through its lifecycle", usage: "bb awa stage <list|show|start|done|blocked|approve|back|resume|stop> [<owner/repo#n>] [options] [--json]" },
+      { name: "stage", summary: "Move a parent issue through its lifecycle", usage: "bb awa stage <list|show|start|done|blocked|approve|back|resume|move|stop> [<owner/repo#n>] [options] [--json]" },
       { name: "organize", summary: "File this plugin's threads in a section per epic", usage: "bb awa organize [--dry-run] [--json]" },
       { name: "lifecycle", summary: "Add the lifecycle's Stage field to a project", usage: "bb awa lifecycle setup <project> [--json]" },
       { name: "provider", summary: "Show or set the agent provider for a project's threads", usage: "bb awa provider <project> [<provider>|default] [--json]" },
@@ -990,14 +996,15 @@ export default async function plugin(bb: BbPluginApi) {
           } else if (sub === "done") {
             const summary = option(rest, "--summary");
             if (summary === undefined || summary.trim() === "") throw new Error('Say what was done: --summary "<text>"');
-            result = await engine.act(r, { type: "done", note: summary, pr: number("--pr"), must: number("--must") }, ctx.threadId);
+            result = await engine.act(r, { type: "done", note: summary, pr: number("--pr"), must: number("--must"), stage: option(rest, "--stage") }, ctx.threadId);
           } else if (sub === "blocked") {
             const reason = option(rest, "--reason");
             if (reason === undefined || reason.trim() === "") throw new Error('Say what is needed: --reason "<text>"');
-            result = await engine.act(r, { type: "blocked", note: reason }, ctx.threadId);
-          } else if (sub === "approve" || sub === "back" || sub === "resume" || sub === "stop") {
+            result = await engine.act(r, { type: "blocked", note: reason, stage: option(rest, "--stage") }, ctx.threadId);
+          } else if (sub === "approve" || sub === "back" || sub === "resume" || sub === "move" || sub === "stop") {
             const action = sub === "back" ? "send-back" : sub;
-            result = await lifecycleAct({ repo: parsed.repo, number: parsed.number, action, note: option(rest, "--note"), to: option(rest, "--to") }, ctx.threadId);
+            const newReviewer = rest.includes("--new-reviewer") ? true : undefined;
+            result = await lifecycleAct({ repo: parsed.repo, number: parsed.number, action, note: option(rest, "--note"), to: option(rest, "--to"), newReviewer }, ctx.threadId);
           } else {
             return { exitCode: 1, stderr: usage };
           }
