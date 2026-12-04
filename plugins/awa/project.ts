@@ -165,6 +165,11 @@ export function parseRef(text: string): { repo: string; number: number } | null 
   return { repo: match[1], number: Number(match[2]) };
 }
 
+export function githubRepo(remote: string): string | null {
+  const match = remote.trim().match(/(?:^|[@/])github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/);
+  return match === null ? null : match[1].toLowerCase();
+}
+
 export interface Qualifier {
   key: string;
   value: string;

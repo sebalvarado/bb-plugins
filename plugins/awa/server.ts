@@ -1,9 +1,13 @@
 import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   agentTarget,
   continuePrompt,
+  githubRepo,
   inProgressMove,
   matches,
   newWorkspace,
@@ -23,6 +27,9 @@ import {
 } from "./project";
 import { createEngine } from "./engine";
 import { stageName, type Run } from "./lifecycle";
+
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
+const repoSchema = z.string().regex(REPO);
 
 const projectSchema = z.object({
   id: z.string(),
@@ -71,7 +78,7 @@ const agentSchema = z.object({
 export type Agent = z.infer<typeof agentSchema>;
 
 const targetSchema = z.object({
-  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  repo: repoSchema,
   number: z.number().int().positive(),
   projectId: z.string().optional(),
   workspace: z.enum(["worktree", "checkout"]).optional(),
@@ -117,16 +124,17 @@ const lifecycleSchema = z.object({
 export type LifecycleView = z.infer<typeof lifecycleSchema>;
 
 const actSchema = z.object({
-  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  repo: repoSchema,
   number: z.number().int().positive(),
-  action: z.enum(["start", "approve", "send-back", "resume", "stop"]),
+  action: z.enum(["start", "approve", "send-back", "resume", "move", "stop"]),
   note: z.string().max(4000).optional(),
   to: z.string().optional(),
+  newReviewer: z.boolean().optional(),
   projectId: z.string().optional(),
 });
 
 export const rpcContract = defineRpcContract({
-  lifecycle: { input: z.object({ repo: z.string(), number: z.number().int().positive() }), output: lifecycleSchema },
+  lifecycle: { input: z.object({ repo: repoSchema, number: z.number().int().positive() }), output: lifecycleSchema },
   lifecycleAct: { input: actSchema, output: z.object({ run: runSchema.nullable(), warning: z.string().nullable() }) },
   lifecycleSetup: { input: z.object({ projectId: z.string().min(1) }), output: z.object({ message: z.string() }) },
   projects: { input: z.object({ force: z.boolean().optional() }), output: z.object({ viewer: z.string(), projects: z.array(projectSchema) }) },
@@ -144,6 +152,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ moved: z.array(z.object({ threadId: z.string(), ref: z.string(), section: z.string() })), skipped: z.number() }),
   },
   continue: { input: z.object({ targets: z.array(targetSchema).min(1).max(10) }), output: z.object({ outcomes: z.array(outcomeSchema) }) },
+  provider: {
+    input: z.object({ projectId: z.string().min(1) }),
+    output: z.object({ providerId: z.string().nullable(), choices: z.array(z.object({ id: z.string(), name: z.string() })) }),
+  },
+  setProvider: { input: z.object({ projectId: z.string().min(1), providerId: z.string().min(1).nullable() }), output: z.object({ providerId: z.string().nullable() }) },
 });
 
 export const CHANGED = "awa-changed";
@@ -234,9 +247,20 @@ const MOVE_MUTATION = `mutation($project: ID!, $item: ID!, $field: ID!, $option:
 const DEFAULT_BRANCHES = new Set(["main", "master", "trunk", "develop"]);
 const GH_CANDIDATES = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 
-function exec(file: string, args: string[], cwd?: string): Promise<string> {
+const DEFAULT_CLONE_ROOT = "~/dev";
+const CLONE_TIMEOUT_MS = 15 * 60_000;
+
+interface Checkout {
+  projectId: string;
+  path: string;
+  hostId: string;
+}
+
+const exists = (path: string) => stat(path).then(() => true, () => false);
+
+function exec(file: string, args: string[], timeout = 60_000): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { cwd, timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(file, args, { timeout, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error === null) resolve(String(stdout));
       else reject(new Error(String(stderr).trim() || error.message));
     });
@@ -264,10 +288,11 @@ interface Link {
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
-    defaultProject: {
-      type: "project",
-      label: "Default project",
-      description: "Where agent threads start for repositories no bb project has checked out.",
+    cloneRoot: {
+      type: "string",
+      label: "Clone repositories into",
+      description: "When no bb project has an issue's repository, Awa clones it into this folder, as <owner>/<repo>, and adds it as a bb project.",
+      default: DEFAULT_CLONE_ROOT,
     },
     workspace: {
       type: "select",
@@ -292,7 +317,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   let ghPath: string | null = null;
-  async function gh(args: string[]): Promise<string> {
+  async function gh(args: string[], timeout?: number): Promise<string> {
     if (ghPath === null) {
       for (const candidate of GH_CANDIDATES) {
         try {
@@ -303,7 +328,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (ghPath === null) throw new Error("The GitHub CLI is not installed. Install it from https://cli.github.com and run gh auth login.");
     }
-    return exec(ghPath, args);
+    return exec(ghPath, args, timeout);
   }
 
   async function graphql(query: string, variables: Record<string, string | number | null>): Promise<any> {
@@ -394,32 +419,135 @@ export default async function plugin(bb: BbPluginApi) {
     return next;
   }
 
-  let repoCache: { at: number; repos: Map<string, { projectId: string; path: string; hostId: string }> } | null = null;
-  async function repoProjects(): Promise<Map<string, { projectId: string; path: string; hostId: string }>> {
-    if (repoCache !== null && Date.now() - repoCache.at < 60_000) return repoCache.repos;
-    const repos = new Map<string, { projectId: string; path: string; hostId: string }>();
-    for (const p of await bb.sdk.projects.list()) {
-      for (const source of p.sources ?? []) {
-        if (source.type !== "local_path") continue;
-        const remote = await exec("git", ["-C", source.path, "remote", "get-url", "origin"]).catch(() => "");
-        const match = remote.trim().match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/);
-        if (match !== null && !repos.has(match[1].toLowerCase())) repos.set(match[1].toLowerCase(), { projectId: p.id, path: source.path, hostId: source.hostId });
-      }
+  const remoteRepo = (path: string, remote: string) =>
+    exec("git", ["-C", path, "remote", "get-url", remote]).then(githubRepo, () => null);
+
+  let repoCache: { at: number; repos: Map<string, Checkout> } | null = null;
+  let scanning: Promise<Map<string, Checkout>> | null = null;
+  function repoProjects(force = false): Promise<Map<string, Checkout>> {
+    if (!force && repoCache !== null && Date.now() - repoCache.at < 60_000) return Promise.resolve(repoCache.repos);
+    scanning ??= scanRepos().finally(() => (scanning = null));
+    return scanning;
+  }
+
+  async function scanRepos(): Promise<Map<string, Checkout>> {
+    const sources = (await bb.sdk.projects.list()).flatMap((p) =>
+      (p.sources ?? []).filter((s) => s.type === "local_path").map((s) => ({ projectId: p.id, path: s.path, hostId: s.hostId })),
+    );
+    const remotes = await Promise.all(
+      sources.map(async (source) => ({ source, origin: await remoteRepo(source.path, "origin"), upstream: await remoteRepo(source.path, "upstream") })),
+    );
+    const repos = new Map<string, Checkout>();
+    for (const remote of ["origin", "upstream"] as const) {
+      for (const r of remotes) if (r[remote] !== null && !repos.has(r[remote])) repos.set(r[remote], r.source);
     }
     repoCache = { at: Date.now(), repos };
     return repos;
   }
 
-  async function bbProjectFor(repo: string): Promise<{ projectId: string; hostId: string | null }> {
-    const found = (await repoProjects()).get(repo.toLowerCase());
-    if (found !== undefined) return { projectId: found.projectId, hostId: found.hostId };
-    const { defaultProject } = await settings.get();
-    if (typeof defaultProject === "string" && defaultProject !== "") {
-      const sources = (await bb.sdk.projects.list()).find((p) => p.id === defaultProject)?.sources ?? [];
-      const source = sources.find((s) => s.isDefault) ?? sources[0];
-      return { projectId: defaultProject, hostId: source?.hostId ?? null };
+  async function hostSeeing(path: string): Promise<string> {
+    for (const host of (await bb.sdk.hosts.list({ type: "persistent" })).filter((h) => h.status === "connected")) {
+      const seen = await bb.sdk.hosts.pathsExist({ hostId: host.id, paths: [path] }).then((r) => Object.values(r.existence).some(Boolean), () => false);
+      if (seen) return host.id;
     }
-    throw new Error(`No bb project has ${repo} checked out. Add one, or choose a Default project in this plugin's settings.`);
+    throw new Error(`No connected bb machine can see ${path}, so Awa cannot add it as a project`);
+  }
+
+  async function cloneAsProject(repo: string): Promise<Checkout> {
+    if (!REPO.test(repo)) throw new Error(`${repo} is not a GitHub repository name`);
+    const configured = (await settings.get()).cloneRoot;
+    const root = (typeof configured === "string" && configured.trim() !== "" ? configured.trim() : DEFAULT_CLONE_ROOT).replace(/^~(?=$|\/)/, homedir());
+    if (!isAbsolute(root)) throw new Error(`Set an absolute folder for "Clone repositories into" in Awa's settings, not ${root}`);
+    const path = join(root, ...repo.toLowerCase().split("/"));
+    await mkdir(dirname(path), { recursive: true });
+    const temp = await mkdtemp(join(dirname(path), `.${basename(path)}-cloning-`));
+    let hostId: string;
+    try {
+      hostId = await hostSeeing(temp);
+      if (await exists(path)) {
+        const remotes = await Promise.all(["origin", "upstream"].map((r) => remoteRepo(path, r)));
+        const finished = await exec("git", ["-C", path, "rev-parse", "--verify", "HEAD"]).then(() => true, () => false);
+        if (!remotes.includes(repo.toLowerCase()) || !finished) {
+          throw new Error(`${path} exists but is not a finished clone of ${repo}. Move it, or change where Awa clones repositories in its settings.`);
+        }
+      } else {
+        await gh(["repo", "clone", repo, temp], CLONE_TIMEOUT_MS);
+        await rename(temp, path);
+      }
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+    const projects = await bb.sdk.projects.list();
+    const existing = projects.find((p) => (p.sources ?? []).some((s) => s.type === "local_path" && s.path === path));
+    if (existing !== undefined) return { projectId: existing.id, path, hostId };
+    const [owner, name] = repo.toLowerCase().split("/");
+    const taken = projects.some((p) => p.name.toLowerCase() === name);
+    const created = await bb.sdk.projects.create({ name: taken ? `${owner}-${name}` : name, source: { type: "local_path", hostId, path } });
+    bb.log.info(`Cloned ${repo} into ${path} and added it as the bb project ${created.name}`);
+    return { projectId: created.id, path, hostId };
+  }
+
+  const cloning = new Map<string, Promise<Checkout>>();
+  function checkoutFor(repo: string, clone: true): Promise<Checkout>;
+  function checkoutFor(repo: string, clone: boolean): Promise<Checkout | null>;
+  async function checkoutFor(repo: string, clone: boolean): Promise<Checkout | null> {
+    const key = repo.toLowerCase();
+    const found = (await repoProjects()).get(key);
+    if (found !== undefined) return found;
+    if (!clone) return null;
+    const pending = cloning.get(key);
+    if (pending !== undefined) return pending;
+    const next = (async () => {
+      const fresh = (await repoProjects(true)).get(key);
+      const checkout = fresh ?? (await cloneAsProject(repo));
+      repoCache?.repos.set(key, checkout);
+      return checkout;
+    })().finally(() => cloning.delete(key));
+    cloning.set(key, next);
+    return next;
+  }
+
+  const providerKey = (boardId: string) => `provider:${boardId}`;
+
+  async function boardProvider(boardId: string | null): Promise<string | null> {
+    return boardId === null ? null : ((await bb.storage.kv.get<string>(providerKey(boardId))) ?? null);
+  }
+
+  async function providerChoices(): Promise<{ id: string; name: string }[]> {
+    return (await bb.sdk.providers.list()).filter((p) => p.available).map((p) => ({ id: p.id, name: p.displayName }));
+  }
+
+  async function setBoardProvider(boardId: string, providerId: string | null): Promise<void> {
+    await board(boardId);
+    if (providerId === null) return bb.storage.kv.delete(providerKey(boardId));
+    const choices = await providerChoices();
+    if (!choices.some((p) => p.id === providerId)) throw new Error(`"${providerId}" is not a provider bb can run. Choose one of: ${choices.map((p) => p.id).join(", ")}`);
+    await bb.storage.kv.set(providerKey(boardId), providerId);
+  }
+
+  async function usableBoardProvider(boardId: string | null): Promise<string | null> {
+    const board = await boardProvider(boardId);
+    if (board !== null && !(await providerChoices()).some((p) => p.id === board)) {
+      throw new Error(`This project's agent provider, ${board}, is not available in bb. Choose another one for the project in Awa.`);
+    }
+    return board;
+  }
+
+  async function boardAgent(boardId: string): Promise<{ providerId?: string; model?: string }> {
+    return (await boardProvider(boardId)) === null ? {} : (await agentModels(boardId)).implementer;
+  }
+
+  async function agentModels(boardId: string | null) {
+    const s = await settings.get();
+    const text = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
+    const board = await usableBoardProvider(boardId);
+    const pick = (providerId: unknown, model: unknown): { providerId?: string; model?: string } => {
+      const provider = text(providerId);
+      const chosen = text(model);
+      if (board === null) return { ...(provider === undefined ? {} : { providerId: provider }), ...(chosen === undefined ? {} : { model: chosen }) };
+      return { providerId: board, ...(provider === board && chosen !== undefined ? { model: chosen } : {}) };
+    };
+    return { reviewer: pick(s.reviewerProvider, s.reviewerModel), implementer: pick(s.implementerProvider, s.implementerModel) };
   }
 
   const linkKey = (r: string) => `link:${r.toLowerCase()}`;
@@ -572,9 +700,9 @@ export default async function plugin(bb: BbPluginApi) {
     return (await settings.get()).workspace === "checkout" ? "checkout" : "worktree";
   }
 
-  async function spawnFor(item: Item, project: { title: string } | null, type: "worktree" | "checkout"): Promise<{ id: string; workspace: string }> {
-    const { projectId, hostId } = await bbProjectFor(item.repo!);
-    if (type === "worktree" && hostId === null) throw new Error(`The bb project for ${item.repo} has no checkout on a machine, so there is nowhere to make a worktree`);
+  async function spawnFor(item: Item, project: Project | null, type: "worktree" | "checkout"): Promise<{ id: string; workspace: string }> {
+    const { projectId, hostId } = await checkoutFor(item.repo!, true);
+    const agent = project === null ? {} : await boardAgent(project.id);
     const title = threadTitle(item);
     const sectionId = await sectionFor(streamOf(item), projectId).catch((error) => {
       bb.log.warn(`Could not file ${ref(item.repo!, item.number!)} under its epic: ${message(error)}`);
@@ -582,7 +710,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const workspace = newWorkspace(item, type);
     if (workspace.type === "checkout") {
-      const thread = await bb.sdk.threads.spawn({ projectId, sectionId, environment: { type: "project-default" }, title, prompt: startPrompt(item, project, workspace) });
+      const thread = await bb.sdk.threads.spawn({ projectId, sectionId, environment: { type: "project-default" }, title, prompt: startPrompt(item, project, workspace), ...agent });
       return { id: thread.id, workspace: "the project's main checkout" };
     }
     if (workspace.base !== null) {
@@ -593,6 +721,7 @@ export default async function plugin(bb: BbPluginApi) {
           title,
           sectionId,
           prompt: startPrompt(item, project, workspace),
+          ...agent,
         });
         return { id: thread.id, workspace: `a new worktree from ${workspace.base}` };
       } catch (error) {
@@ -606,6 +735,7 @@ export default async function plugin(bb: BbPluginApi) {
       title,
       sectionId,
       prompt: startPrompt(item, project, fresh),
+      ...agent,
     });
     return { id: thread.id, workspace: "a new worktree from the default branch" };
   }
@@ -681,18 +811,11 @@ export default async function plugin(bb: BbPluginApi) {
     fields: async (projectId) => (await board(projectId)).fields,
     forget: (projectId) => boards.delete(projectId),
     lookup,
-    checkout: async (repo) => (await repoProjects()).get(repo.toLowerCase()) ?? null,
+    checkout: (repo, clone) => checkoutFor(repo, clone),
     agentFor: async (target) => (await agents([target]))[target.ref]?.[0]?.threadId ?? null,
     moveToInProgress,
     section: (stream, projectId) => sectionFor(stream, projectId),
-    models: async () => {
-      const s = await settings.get();
-      const pick = (providerId: unknown, model: unknown) => ({
-        ...(typeof providerId === "string" && providerId.trim() !== "" ? { providerId: providerId.trim() } : {}),
-        ...(typeof model === "string" && model.trim() !== "" ? { model: model.trim() } : {}),
-      });
-      return { reviewer: pick(s.reviewerProvider, s.reviewerModel), implementer: pick(s.implementerProvider, s.implementerModel) };
-    },
+    models: agentModels,
   });
 
   bb.background.schedule("lifecycle-merges", "*/5 * * * *", () => engine.sweep());
@@ -721,6 +844,10 @@ export default async function plugin(bb: BbPluginApi) {
       return engine.act(r, { type: "send-back", note: input.note }, threadId);
     }
     if (input.action === "resume") return engine.act(r, { type: "resume", to: input.to, note: input.note }, threadId);
+    if (input.action === "move") {
+      if (input.to === undefined || input.to === "") throw new Error("Say which stage to move to: --to <stage id>");
+      return engine.act(r, { type: "move", to: input.to, note: input.note, newReviewer: input.newReviewer }, threadId);
+    }
     return engine.act(r, { type: "stop", note: input.note }, threadId);
   }
 
@@ -734,6 +861,11 @@ export default async function plugin(bb: BbPluginApi) {
     agents: async ({ targets }) => ({ agents: await agents(targets) }),
     continue: async ({ targets }) => ({ outcomes: await continueMany(targets) }),
     organize: async ({ dryRun }) => organize(dryRun),
+    provider: async ({ projectId }) => ({ providerId: await boardProvider(projectId), choices: await providerChoices() }),
+    setProvider: async ({ projectId, providerId }) => {
+      await setBoardProvider(projectId, providerId);
+      return { providerId };
+    },
     lifecycle: ({ repo, number }) => lifecycleView(repo, number),
     lifecycleAct: (input) => lifecycleAct(input),
     lifecycleSetup: async ({ projectId }) => {
@@ -754,21 +886,24 @@ export default async function plugin(bb: BbPluginApi) {
     "                                                               each one, or start one in a new worktree (--checkout:",
     "                                                               the main checkout), and move it to In progress",
     "  bb awa organize [--dry-run] [--json]             file the threads this plugin started in a section per epic",
+    "  bb awa provider <project> [<provider>|default]  the agent provider for threads started from a project,",
+    "                                                               such as acp-cursor; default goes back to bb's default",
     "",
     "The lifecycle of a parent issue, defined in the repository's .bb/lifecycle.json:",
     "  bb awa lifecycle setup <project>        add the Stage field to a project's board",
     "  bb awa stage list                       every issue in the lifecycle and its stage",
     "  bb awa stage show <owner/repo#n>        one issue's stage, threads and history",
     "  bb awa stage start <owner/repo#n> [--project <project>]",
-    '  bb awa stage done <owner/repo#n> --summary "<text>" [--pr <n>] [--must <n>]   an agent finished its stage',
-    '  bb awa stage blocked <owner/repo#n> --reason "<text>"                        an agent needs the maintainer',
+    '  bb awa stage done <owner/repo#n> --stage <id> --summary "<text>" [--pr <n>] [--must <n>]   an agent finished its stage',
+    '  bb awa stage blocked <owner/repo#n> --stage <id> --reason "<text>"                        an agent needs the maintainer',
     '  bb awa stage approve <owner/repo#n> [--note "<text>"]                       the maintainer passes a gate',
     '  bb awa stage back <owner/repo#n> --note "<what to change>"                  the maintainer sends it back',
     '  bb awa stage resume <owner/repo#n> [--to <stage id>] [--note "<text>"]',
+    '  bb awa stage move <owner/repo#n> --to <stage id> [--note "<text>"] [--new-reviewer]   the maintainer moves it to any stage',
     "  bb awa stage stop <owner/repo#n>",
     "",
     "<project> is a number (owner/number when two owners share it), or part of the title.",
-    'A filter is free text plus qualifiers: status:ready epic:"move money" label:bug assignee:@me is:open has:agent no:assignee -label:epic',
+    'A filter is free text plus qualifiers: status:ready epic:"check out" label:bug assignee:@me is:open has:agent no:assignee -label:epic',
   ].join("\n");
 
   async function resolveProject(text: string): Promise<Project> {
@@ -794,9 +929,10 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "projects", summary: "List every GitHub Project this login can see", usage: "bb awa projects [--json]" },
       { name: "items", summary: "List a project's items, filtered", usage: 'bb awa items <project> [--filter "<query>"] [--json]' },
       { name: "continue", summary: "Continue or start an agent on each issue", usage: "bb awa continue <owner/repo#n>... [--project <project>] [--worktree|--checkout] [--json]" },
-      { name: "stage", summary: "Move a parent issue through its lifecycle", usage: "bb awa stage <list|show|start|done|blocked|approve|back|resume|stop> [<owner/repo#n>] [options] [--json]" },
+      { name: "stage", summary: "Move a parent issue through its lifecycle", usage: "bb awa stage <list|show|start|done|blocked|approve|back|resume|move|stop> [<owner/repo#n>] [options] [--json]" },
       { name: "organize", summary: "File this plugin's threads in a section per epic", usage: "bb awa organize [--dry-run] [--json]" },
       { name: "lifecycle", summary: "Add the lifecycle's Stage field to a project", usage: "bb awa lifecycle setup <project> [--json]" },
+      { name: "provider", summary: "Show or set the agent provider for a project's threads", usage: "bb awa provider <project> [<provider>|default] [--json]" },
     ],
     async run(argv, ctx) {
       const json = argv.includes("--json");
@@ -860,14 +996,15 @@ export default async function plugin(bb: BbPluginApi) {
           } else if (sub === "done") {
             const summary = option(rest, "--summary");
             if (summary === undefined || summary.trim() === "") throw new Error('Say what was done: --summary "<text>"');
-            result = await engine.act(r, { type: "done", note: summary, pr: number("--pr"), must: number("--must") }, ctx.threadId);
+            result = await engine.act(r, { type: "done", note: summary, pr: number("--pr"), must: number("--must"), stage: option(rest, "--stage") }, ctx.threadId);
           } else if (sub === "blocked") {
             const reason = option(rest, "--reason");
             if (reason === undefined || reason.trim() === "") throw new Error('Say what is needed: --reason "<text>"');
-            result = await engine.act(r, { type: "blocked", note: reason }, ctx.threadId);
-          } else if (sub === "approve" || sub === "back" || sub === "resume" || sub === "stop") {
+            result = await engine.act(r, { type: "blocked", note: reason, stage: option(rest, "--stage") }, ctx.threadId);
+          } else if (sub === "approve" || sub === "back" || sub === "resume" || sub === "move" || sub === "stop") {
             const action = sub === "back" ? "send-back" : sub;
-            result = await lifecycleAct({ repo: parsed.repo, number: parsed.number, action, note: option(rest, "--note"), to: option(rest, "--to") }, ctx.threadId);
+            const newReviewer = rest.includes("--new-reviewer") ? true : undefined;
+            result = await lifecycleAct({ repo: parsed.repo, number: parsed.number, action, note: option(rest, "--note"), to: option(rest, "--to"), newReviewer }, ctx.threadId);
           } else {
             return { exitCode: 1, stderr: usage };
           }
@@ -906,6 +1043,17 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (shown.length > 200) lines.push(`… and ${shown.length - 200} more; narrow the filter`);
           return { exitCode: 0, stdout: lines.join("\n") };
+        }
+        if (command === "provider") {
+          const [name, choice] = rest;
+          if (name === undefined) return { exitCode: 1, stderr: usage };
+          const p = await resolveProject(name);
+          if (choice !== undefined) await setBoardProvider(p.id, choice === "default" ? null : choice);
+          const providerId = await boardProvider(p.id);
+          if (json) return { exitCode: 0, stdout: JSON.stringify({ ok: true, project: p.id, providerId }) };
+          const choices = await providerChoices();
+          const shown = providerId === null ? "bb's default" : (choices.find((c) => c.id === providerId)?.name ?? providerId);
+          return { exitCode: 0, stdout: `${p.title}: agents start with ${shown}.${choice === undefined ? `\nChoices: ${choices.map((c) => c.id).join(", ")}, default` : ""}` };
         }
         if (command === "organize") {
           const result = await organize(rest.includes("--dry-run"));

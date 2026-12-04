@@ -21,6 +21,41 @@ function defined<T extends Record<string, unknown>>(input: T): T {
   return Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) as T;
 }
 
+function ProviderSelect({ projectId, onError }: { projectId: string; onError: (cause: unknown) => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [state, setState] = useState<{ providerId: string | null; choices: { id: string; name: string }[] } | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    setState(null);
+    rpc.call("provider", { projectId }).then(setState, onError);
+  }, [rpc, projectId, onError]);
+  if (state === null) return null;
+  return (
+    <select
+      aria-label="Agent provider"
+      title="The agent that threads started from this project use"
+      className="h-8 cursor-pointer rounded-md border border-border bg-transparent px-2 text-xs text-muted-foreground"
+      value={state.providerId ?? ""}
+      disabled={saving}
+      onChange={(e) => {
+        const providerId = e.target.value === "" ? null : e.target.value;
+        setSaving(true);
+        rpc
+          .call("setProvider", { projectId, providerId })
+          .then(() => setState((s) => s && { ...s, providerId }), onError)
+          .finally(() => setSaving(false));
+      }}
+    >
+      <option value="">Agents: bb default</option>
+      {state.choices.map((c) => (
+        <option key={c.id} value={c.id}>
+          Agents: {c.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function WorkspaceSelect({ value, onChange }: { value: WorkspaceType; onChange: (value: WorkspaceType) => void }) {
   return (
     <select
@@ -248,6 +283,9 @@ function LifecycleSection({ item, fields, project }: { item: Item; fields: Field
   const [view, setView] = useState<LifecycleView | null>(null);
   const [note, setNote] = useState("");
   const [resumeAt, setResumeAt] = useState("");
+  const [moveTo, setMoveTo] = useState("");
+  const [moveNote, setMoveNote] = useState("");
+  const [newReviewer, setNewReviewer] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const repo = item.repo!;
@@ -268,12 +306,21 @@ function LifecycleSection({ item, fields, project }: { item: Item; fields: Field
   if (view === null) return null;
   if (!view.available) return <p className="text-xs text-muted-foreground">No lifecycle: {view.error}</p>;
 
-  const act = async (action: "start" | "approve" | "send-back" | "resume" | "stop") => {
+  const act = async (action: "start" | "approve" | "send-back" | "resume" | "move" | "stop") => {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await rpc.call("lifecycleAct", defined({ repo, number, action, note: note.trim() === "" ? undefined : note.trim(), to: action === "resume" && resumeAt !== "" ? resumeAt : undefined, projectId: project?.id }));
-      setNote("");
+      const text = (action === "move" ? moveNote : note).trim();
+      const to = action === "resume" && resumeAt !== "" ? resumeAt : action === "move" ? moveTo : undefined;
+      const result = await rpc.call(
+        "lifecycleAct",
+        defined({ repo, number, action, note: text === "" ? undefined : text, to, newReviewer: action === "move" && newReviewer ? true : undefined, projectId: project?.id }),
+      );
+      if (action === "move") {
+        setMoveTo("");
+        setMoveNote("");
+        setNewReviewer(false);
+      } else setNote("");
       if (result.warning !== null) setNotice(result.warning);
       refresh();
     } catch (cause) {
@@ -405,6 +452,52 @@ function LifecycleSection({ item, fields, project }: { item: Item; fields: Field
               </div>
             </div>
           ) : null}
+          <details className="text-xs">
+            <summary className="cursor-pointer text-muted-foreground">Move to another stage</summary>
+            <div className="mt-1.5 space-y-1.5">
+              <select
+                aria-label="Move to"
+                value={moveTo}
+                onChange={(e) => {
+                  setMoveTo(e.target.value);
+                  setNewReviewer(false);
+                }}
+                className="h-8 w-full rounded-md border border-border bg-transparent px-2 text-xs"
+              >
+                <option value="">Choose a stage</option>
+                {stages.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.id === run.stage ? `${s.name} (again)` : s.name}
+                  </option>
+                ))}
+              </select>
+              <textarea
+                value={moveNote}
+                onChange={(e) => setMoveNote(e.target.value)}
+                rows={2}
+                placeholder="Why, and what the agent should know"
+                className="w-full resize-y rounded-md border border-input bg-transparent px-2 py-1 text-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+              {stages.find((s) => s.id === moveTo)?.kind === "review" ? (
+                <label className="flex cursor-pointer items-center gap-2">
+                  <Checkbox checked={newReviewer} onCheckedChange={(on) => setNewReviewer(on === true)} />
+                  With a new reviewer thread
+                </label>
+              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || moveTo === ""}
+                onClick={() => {
+                  const target = stages.find((s) => s.id === moveTo);
+                  if (target?.kind === "end" && !window.confirm(`Move to ${target.name}? That finishes the lifecycle.`)) return;
+                  void act("move");
+                }}
+              >
+                Move to {stages.find((s) => s.id === moveTo)?.name ?? "stage"}
+              </Button>
+            </div>
+          </details>
           <details className="text-xs">
             <summary className="cursor-pointer text-muted-foreground">History</summary>
             <ul className="mt-1 space-y-1">
@@ -786,6 +879,7 @@ function ProjectsPage() {
             <Icon name="ExternalLink" className="size-3.5" />
           </a>
         ) : null}
+        {board?.project ? <ProviderSelect projectId={board.project.id} onError={report} /> : null}
         <div className="ml-auto flex items-center gap-1">
           {source !== SEARCH ? (
             <>
@@ -856,7 +950,7 @@ function ProjectsPage() {
               runSearch();
             }}
           >
-            <Input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder='GitHub search: is:open label:bug "llave"' className="h-8 text-sm" aria-label="GitHub search" />
+            <Input value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder='GitHub search: is:open label:bug "refund"' className="h-8 text-sm" aria-label="GitHub search" />
             <Button type="submit" size="sm" disabled={loading}>
               Search
             </Button>
@@ -867,7 +961,7 @@ function ProjectsPage() {
             <Input
               value={view.filters.query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder='Filter: text, status:ready, epic:"move money", label:bug, assignee:@me, is:open, no:agent'
+              placeholder='Filter: text, status:ready, epic:"check out", label:bug, assignee:@me, is:open, no:agent'
               className="h-8 pl-8 text-sm"
               aria-label="Filter"
             />

@@ -75,12 +75,13 @@ export interface Run {
 }
 
 export type Event =
-  | { type: "done"; note: string; pr?: number; must?: number }
-  | { type: "blocked"; note: string }
+  | { type: "done"; note: string; pr?: number; must?: number; stage?: string }
+  | { type: "blocked"; note: string; stage?: string }
   | { type: "approve"; note?: string }
   | { type: "send-back"; note: string }
   | { type: "merged" }
   | { type: "resume"; to?: string; note?: string }
+  | { type: "move"; to: string; note?: string; newReviewer?: boolean }
   | { type: "stop"; note?: string };
 
 export type Action = { type: "send"; actor: "implementer" | "reviewer"; stage: Stage; note: string } | { type: "wait"; stage: Stage | null; why: string } | { type: "finished" };
@@ -129,8 +130,40 @@ function move(run: Run, to: string, now: string, note: string): Run {
   return { ...run, stage: to, stoppedAt: to === NEEDS_YOU ? run.stage : null, stageStartedAt: now, history: [...run.history, { stage: to, at: now, note }] };
 }
 
+export function authorize(def: Lifecycle, run: Run, event: Event, threadId: string | undefined): void {
+  if (threadId === undefined) return;
+  if (event.type !== "done" && event.type !== "blocked") {
+    throw new Error("Gates are the maintainer's: an agent thread cannot approve, send back, resume, move or stop a stage. Ask the maintainer to do it from Awa.");
+  }
+  if (event.stage === undefined) {
+    throw new Error(`Name the stage you are reporting: --stage <id>, one of ${enabled(def).map((s) => s.id).join(", ")}`);
+  }
+  const own = [run.implementer, run.reviewer].filter((t) => t !== null);
+  if (own.length > 0 && !own.includes(threadId)) throw new Error(`${stageName(def, run.stage)} is reported by this lifecycle's own threads (${own.join(", ")}), not this one`);
+  if (event.type === "done" && stage(def, run.stage)?.kind === "review" && threadId !== run.reviewer) {
+    throw new Error(run.reviewer === null ? "The review has no reviewer thread yet; only a reviewer reports it" : `Only the reviewer thread, ${run.reviewer}, reports the review`);
+  }
+}
+
+export function mergedDuring(run: Run, pr: { mergedAt: string | null }): boolean {
+  return pr.mergedAt !== null && Date.parse(pr.mergedAt) >= Date.parse(run.history[0]?.at ?? run.stageStartedAt);
+}
+
 export function transition(def: Lifecycle, run: Run, event: Event, now: string): { run: Run; action: Action } {
   if (event.type === "stop") throw new Error("Stopping removes the run; it is not a transition");
+  if (event.type === "move") {
+    const to = stage(def, event.to);
+    if (to === null || !to.enabled) throw new Error(`There is no stage "${event.to}" to move to`);
+    if (event.newReviewer === true && to.kind !== "review") throw new Error("A new reviewer thread is only for moving to the review stage");
+    const base = event.newReviewer === true ? { ...run, reviewer: null } : run;
+    const reset = to.kind === "review" || to.kind === "address" ? { ...base, round: 0 } : base;
+    const note = event.note?.trim() ?? "";
+    const next = move(reset, to.id, now, note === "" ? "Moved by you" : `Moved by you: ${note}`);
+    return { run: next, action: enter(next, to, note) };
+  }
+  if ((event.type === "done" || event.type === "blocked") && event.stage !== undefined && event.stage !== run.stage) {
+    throw new Error(`${run.ref} is no longer at ${stageName(def, event.stage)}; it is at ${stageName(def, run.stage)}, so this report is out of date`);
+  }
   if (run.stage === NEEDS_YOU) {
     if (event.type !== "resume") throw new Error(`${run.ref} is waiting for you; resume it first`);
     const to = stage(def, event.to ?? run.stoppedAt ?? "");
@@ -142,6 +175,7 @@ export function transition(def: Lifecycle, run: Run, event: Event, now: string):
   const current = stage(def, run.stage);
   if (current === null) throw new Error(`${run.ref} is at "${run.stage}", which ${LIFECYCLE_FILE} no longer has; resume it at another stage`);
   if (event.type === "resume") throw new Error(`${run.ref} is not waiting for you`);
+  if (current.kind === "end") throw new Error(`${run.ref} is finished; move it to another stage to go on`);
   if (event.type === "blocked") {
     const next = move(run, NEEDS_YOU, now, `Blocked at ${current.name}: ${event.note}`);
     return { run: next, action: { type: "wait", stage: null, why: `is blocked at ${current.name}: ${event.note}` } };
@@ -231,15 +265,16 @@ export function stagePrompt(def: Lifecycle, run: Run, s: Stage, note: string): s
   if (s.instructions !== "") lines.push(s.instructions, "");
   if (run.pr !== null) lines.push(`Its pull request is #${run.pr}: gh pr view ${run.pr} -R ${run.repo} --comments`);
   if (s.kind === "review") lines.push(`This is review round ${run.round + 1} of at most ${def.reviewRounds}.`);
-  if (s.kind === "address") lines.push(`Address the findings of review round ${run.round}${note === "" ? "" : ` (${note})`}.`);
-  if (note !== "" && s.kind !== "address") lines.push(`From the maintainer: ${note}`);
-  const flags = [s.requires === "pull-request" && run.pr === null ? " --pr <number>" : "", s.kind === "review" ? " --must <open must findings>" : ""].join("");
+  if (s.kind === "address") lines.push(run.round > 0 ? `Address the findings of review round ${run.round}${note === "" ? "" : ` (${note})`}.` : "Address the latest review's findings.");
+  if (note !== "" && (s.kind !== "address" || run.round === 0)) lines.push(`From the maintainer: ${note}`);
+  const needsPr = s.requires === "pull-request" || s.kind === "review" || s.kind === "address";
+  const flags = [` --stage ${s.id}`, needsPr && run.pr === null ? " --pr <number>" : "", s.kind === "review" ? " --must <open must findings>" : ""].join("");
   lines.push(
     "",
     "When this stage is finished, report it, and the lifecycle hands on the next one:",
     `  bb awa stage done ${run.ref} --summary "<what you did, in a sentence or two>"${flags}`,
     "If you cannot go on without the maintainer, say why instead:",
-    `  bb awa stage blocked ${run.ref} --reason "<what you need>"`,
+    `  bb awa stage blocked ${run.ref} --stage ${s.id} --reason "<what you need>"`,
   );
   return lines.join("\n");
 }
