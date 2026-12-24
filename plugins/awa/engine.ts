@@ -8,20 +8,26 @@ import {
   authorize,
   begin,
   mergedDuring,
+  observe,
+  silence,
   boardOptions,
   checks,
+  failedAt,
+  isFinished,
   parseLifecycle,
   stage,
   stageName,
   stagePrompt,
   transition,
+  workingThread,
   type Action,
   type Event,
+  type Facts,
   type Lifecycle,
   type Rollup,
   type Run,
-} from "./lifecycle";
-import { agentTarget, ref, streamFromTitle, type Field, type Item } from "./project";
+} from "./lifecycle.ts";
+import { agentTarget, ref, streamFromTitle, type Field, type Item } from "./project.ts";
 
 export interface Deps {
   bb: BbPluginApi;
@@ -49,10 +55,21 @@ const prSchema = z.object({
   state: z.string(),
   isDraft: z.boolean(),
   mergedAt: z.string().nullable().default(null),
+  closedAt: z.string().nullable().default(null),
   url: z.string(),
   statusCheckRollup: z.array(z.record(z.string(), z.unknown())).nullable().default([]),
   commits: z.array(z.object({ committedDate: z.string() })).default([]),
 });
+
+const issueSchema = z.object({
+  state: z.string(),
+  stateReason: z.string().nullish().transform((r) => (r === undefined || r === null || r === "" ? null : r)),
+  closedAt: z.string().nullable().default(null),
+});
+
+const STAGE_ON_BOARD = `query($item: ID!, $field: String!) {
+  node(id: $item) { ... on ProjectV2Item { fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } }
+}`;
 
 const later = (a: string, b: string) => Date.parse(a) >= Date.parse(b);
 
@@ -177,7 +194,7 @@ export function createEngine(deps: Deps) {
   async function perform(def: Lifecycle, run: Run, action: Action, item: Item | null): Promise<{ run: Run; warning: string | null }> {
     let warning = await mirror(def, run).catch((error) => `Could not set the board's ${def.field}: ${error instanceof Error ? error.message : String(error)}`);
     if (action.type === "send") {
-      const prompt = stagePrompt(def, run, action.stage, action.note);
+      const prompt = stagePrompt(def, run, action.stage, action.note, action.from);
       try {
         run = action.actor === "reviewer" ? await reviewer(run, prompt) : await implementer(def, run, prompt, item);
       } catch (error) {
@@ -195,7 +212,7 @@ export function createEngine(deps: Deps) {
   }
 
   async function pullRequest(repo: string, number: number) {
-    const raw = await deps.gh(["pr", "view", String(number), "-R", repo, "--json", "state,isDraft,mergedAt,url,statusCheckRollup,commits"]);
+    const raw = await deps.gh(["pr", "view", String(number), "-R", repo, "--json", "state,isDraft,mergedAt,closedAt,url,statusCheckRollup,commits"]);
     return prSchema.parse(JSON.parse(raw));
   }
 
@@ -267,32 +284,96 @@ export function createEngine(deps: Deps) {
       if (run === null) throw new Error(`${r} is not in the lifecycle`);
       const { def } = await definition(run.repo);
       authorize(def, run, event, threadId);
-      if (event.type === "stop") {
-        await bb.storage.kv.delete(key(r));
-        bb.realtime.publish(RUN_CHANGED, { ref: r });
-        return { run: null, warning: null };
-      }
-      await verify(def, run, event);
-      const { run: next, action } = transition(def, run, event, new Date().toISOString());
-      const item = action.type === "send" ? await deps.lookup(run.repo, run.number).then((l) => l.item, () => null) : null;
-      return perform(def, next, action, item);
+      return apply(def, run, event);
     });
   }
 
+  async function apply(def: Lifecycle, run: Run, event: Event) {
+    if (event.type === "stop") {
+      await bb.storage.kv.delete(key(run.ref));
+      bb.realtime.publish(RUN_CHANGED, { ref: run.ref });
+      return { run: null, warning: null };
+    }
+    await verify(def, run, event);
+    const { run: next, action } = transition(def, run, event, new Date().toISOString());
+    const item = action.type === "send" ? await deps.lookup(run.repo, run.number).then((l) => l.item, () => null) : null;
+    return perform(def, next, action, item);
+  }
+
+  async function threadFacts(threadId: string | null): Promise<Facts["thread"]> {
+    if (threadId === null) return null;
+    const thread = await bb.sdk.threads.get({ threadId }).catch((error) => {
+      if (/thread.not.found/i.test(error instanceof Error ? error.message : String(error))) return null;
+      throw error;
+    });
+    return thread === null || thread.deletedAt !== null ? null : { status: thread.status, lastActiveAt: Math.max(thread.latestAttentionAt, thread.updatedAt) };
+  }
+
+  async function mergedMentions(run: Run): Promise<string[]> {
+    const raw = await deps.gh([
+      "api",
+      `repos/${run.repo}/issues/${run.number}/timeline`,
+      "--paginate",
+      "--jq",
+      '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | [.source.issue.repository.full_name, .source.issue.number, .source.issue.pull_request.merged_at] | @json',
+    ]);
+    const merged = raw.split("\n").flatMap((line) => (line.trim() === "" ? [] : [JSON.parse(line) as [string, number, string]]));
+    return [...new Set(merged.filter(([, , at]) => later(at, run.stageStartedAt)).sort((a, b) => Date.parse(a[2]) - Date.parse(b[2])).map(([repo, n]) => (repo.toLowerCase() === run.repo.toLowerCase() ? `#${n}` : ref(repo, n))))];
+  }
+
+  async function facts(def: Lifecycle, run: Run, now: string): Promise<Facts> {
+    const [issue, pr] = await Promise.all([
+      deps.gh(["issue", "view", String(run.number), "-R", run.repo, "--json", "state,stateReason,closedAt"]).then((raw) => issueSchema.parse(JSON.parse(raw))),
+      run.pr === null ? null : pullRequest(run.repo, run.pr),
+    ]);
+    const thread = await threadFacts(workingThread(def, run)?.threadId ?? null);
+    return {
+      issue: { state: issue.state, reason: issue.stateReason, closedAt: issue.closedAt },
+      pr: pr === null ? null : { state: pr.state, mergedAt: pr.mergedAt, closedAt: pr.closedAt, failedAt: failedAt((pr.statusCheckRollup ?? []) as Rollup[]) },
+      thread,
+      mergedMentions: silence(def, run, thread, now) === null ? [] : await mergedMentions(run).catch(() => []),
+    };
+  }
+
+  const uncorrectable = new Set<string>();
+  const boardErrors = new Set<string>();
+  async function correctBoard(def: Lifecycle, run: Run): Promise<void> {
+    const attempt = `${run.ref} ${run.stageStartedAt}`;
+    if (run.itemId === null || uncorrectable.has(attempt)) return;
+    try {
+      const data = await deps.graphql(STAGE_ON_BOARD, { item: run.itemId, field: def.field });
+      if (data?.node?.fieldValueByName?.name === stageName(def, run.stage)) return;
+      const warning = await mirror(def, run);
+      if (warning === null) return;
+      uncorrectable.add(attempt);
+      bb.log.warn(`${run.ref}: ${warning}`);
+    } catch (error) {
+      if (!boardErrors.has(attempt)) bb.log.warn(`${run.ref}: could not check the board: ${error instanceof Error ? error.message : String(error)}`);
+      boardErrors.add(attempt);
+    }
+  }
+
+  async function check(r: string): Promise<void> {
+    const run = await load(r);
+    if (run === null) return;
+    const { def } = await definition(run.repo);
+    if (isFinished(def, run)) return;
+    const now = new Date().toISOString();
+    const event = observe(def, run, await facts(def, run, now), now);
+    if (event === null) return correctBoard(def, run);
+    bb.log.info(`${run.ref}: ${"note" in event && event.note !== undefined ? event.note : event.type}`);
+    await apply(def, run, event);
+  }
+
+  /** Compares every unfinished run with GitHub and its agent's thread, and catches it up. */
   async function sweep(): Promise<void> {
-    for (const run of await list()) {
-      try {
-        const { def } = await definition(run.repo);
-        if (stage(def, run.stage)?.requires !== "merged" || run.pr === null) continue;
-        const info = await pullRequest(run.repo, run.pr);
-        if (info.state === "MERGED" && mergedDuring(run, info)) await act(run.ref, { type: "merged" });
-      } catch (error) {
-        bb.log.warn(`lifecycle sweep, ${run.ref}: ${error instanceof Error ? error.message : String(error)}`);
-      }
+    for (const { ref: r } of await list()) {
+      await serial(r, () => check(r)).catch((error) => bb.log.warn(`lifecycle check, ${r}: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 
   async function setup(projectId: string, def: Lifecycle): Promise<string> {
+    uncorrectable.clear();
     const fields = await deps.fields(projectId);
     const existing = fields.find((f) => f.name === def.field);
     const wanted = boardOptions(def);

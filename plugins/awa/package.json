@@ -7,7 +7,7 @@
   "packageManager": "pnpm@12.16.1",
   "scripts": {
     "typecheck": "tsc",
-    "test": "node --experimental-strip-types --test project.test.ts lifecycle.test.ts"
+    "test": "node --experimental-strip-types --test project.test.ts lifecycle.test.ts engine.test.ts"
   },
   "engines": {
     "bb": ">=0.48",
