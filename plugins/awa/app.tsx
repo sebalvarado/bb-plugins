@@ -343,7 +343,8 @@ function LifecycleSection({ item, fields, project }: { item: Item; fields: Field
 
   const run = view.run;
   const stages = view.stages.filter((s) => s.enabled);
-  const current = run === null ? -1 : stages.findIndex((s) => s.id === (run.stage === "needs-you" ? run.stoppedAt : run.stage));
+  const finished = (run?.finishedAt ?? null) !== null;
+  const current = run === null ? -1 : finished ? stages.length : stages.findIndex((s) => s.id === (run.stage === "needs-you" ? run.stoppedAt : run.stage));
   const stage = run === null ? undefined : view.stages.find((s) => s.id === run.stage);
   const needsYou = run?.stage === "needs-you";
   const missingField = project !== null && view.field !== null && !fields.some((f) => f.name === view.field);

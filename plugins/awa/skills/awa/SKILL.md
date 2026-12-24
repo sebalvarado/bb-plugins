@@ -43,4 +43,6 @@ bb awa stage blocked <owner/repo#n> --stage <id> --reason "<what is needed>"
 
 `--stage` names the stage being reported, so a report that arrives after the maintainer moved the epic is refused rather than finishing the wrong stage. Either of the lifecycle's threads, its implementer or its reviewer, may report a stage, but only the reviewer reports the review. An epic can span several pull requests: `--pr <n>` on `done` makes that one the epic's pull request from then on, and a pull request merged after the lifecycle began counts as finished work.
 
+Every five minutes Awa checks each unfinished epic against GitHub and its thread. A thread that goes idle for six hours without reporting its stage puts the epic in Needs you, so always end a stage with `done` or `blocked`.
+
 Approving, sending back, resuming, moving and stopping are the maintainer's, from the Awa page or `stage approve|back|resume|move|stop`. `stage move <owner/repo#n> --to <stage id> [--new-reviewer]` jumps to any stage, from any stage; `--new-reviewer` starts the review with a fresh reviewer thread. An agent never runs them, even when asked to in a thread.

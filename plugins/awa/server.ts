@@ -109,6 +109,7 @@ const runSchema = z.object({
   implementer: z.string().nullable(),
   reviewer: z.string().nullable(),
   stageStartedAt: z.string(),
+  finishedAt: z.string().nullable().optional(),
   history: z.array(z.object({ stage: z.string(), at: z.string(), note: z.string() })),
 });
 
@@ -818,7 +819,7 @@ export default async function plugin(bb: BbPluginApi) {
     models: agentModels,
   });
 
-  bb.background.schedule("lifecycle-merges", "*/5 * * * *", () => engine.sweep());
+  bb.background.schedule("lifecycle-check", "*/5 * * * *", () => engine.sweep());
 
   async function lifecycleView(repo: string, number: number) {
     const { def, error } = await engine.describe(repo);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { NEEDS_YOU, authorize, begin, boardOptions, checks, enabled, mergedDuring, parseLifecycle, stage, stagePrompt, transition, type Event, type Run } from "./lifecycle.ts";
+import { NEEDS_YOU, authorize, begin, boardOptions, checks, enabled, failedAt, mergedDuring, observe, parseLifecycle, stage, stagePrompt, transition, type Event, type Facts, type Run } from "./lifecycle.ts";
 
 const def = parseLifecycle(readFileSync(new URL("./lifecycle.example.json", import.meta.url), "utf8"));
 const NOW = "2026-11-14T05:00:00.000Z";
@@ -204,4 +204,145 @@ test("a moved-to address stage asks for the latest review and passes on the main
   assert.match(prompt, /Address the latest review's findings\./);
   assert.match(prompt, /From the maintainer: fix the passkey finding/);
   assert.match(prompt, /--stage address/);
+});
+
+const LATER = "2026-11-14T06:00:00.000Z";
+const DAY_AFTER = "2026-11-15T05:00:00.000Z";
+const working = { status: "active", lastActiveAt: Date.parse(NOW) };
+const facts = (extra: Partial<Facts> = {}): Facts => ({ issue: { state: "OPEN", reason: null, closedAt: null }, pr: null, thread: working, mergedMentions: [], ...extra });
+const pull = (extra: Partial<NonNullable<Facts["pr"]>> = {}) => ({ state: "OPEN", mergedAt: null, closedAt: null, failedAt: null, ...extra });
+const merged = pull({ state: "MERGED", mergedAt: LATER, closedAt: LATER });
+const see = (run: Run, f: Facts, now = LATER) => {
+  const event = observe(def, run, f, now);
+  return event === null || event.type === "stop" ? event : transition(def, run, event, now).run;
+};
+
+test("nothing new on GitHub or in the thread leaves the run alone", () => {
+  assert.equal(see(started(), facts()), null);
+  assert.equal(see(toReview().run, facts({ pr: pull({ failedAt: LATER }) })), null);
+});
+
+test("a merge during review or address moves the run past the merge and says what was cut short", () => {
+  const address = walk(toReview().run, done({ must: 2 })).run;
+  for (const run of [toReview().run, address, transition(def, address, { type: "blocked", note: "stuck" }, NOW).run]) {
+    const next = see(run, facts({ pr: merged })) as Run;
+    assert.equal(next.stage, "merged");
+    assert.match(next.history.at(-1)!.note, /#40 was merged during (Review|Address review), before that stage finished/);
+  }
+  assert.deepEqual(observe(def, walk(toReview().run, done({ must: 0 })).run, facts({ pr: merged }), LATER), { type: "merged" });
+});
+
+test("a merge older than the stage, or while still building, does not undo the maintainer's move", () => {
+  const again = transition(def, toReview().run, { type: "move", to: "review" }, DAY_AFTER).run;
+  assert.equal(see(again, facts({ pr: merged }), DAY_AFTER), null);
+  const building = transition(def, toReview().run, { type: "move", to: "build" }, NOW).run;
+  assert.equal(see(building, facts({ pr: merged })), null);
+});
+
+test("a closed issue finishes the run, or stops it when it is not planned", () => {
+  const closed = (reason: string) => facts({ issue: { state: "CLOSED", reason, closedAt: LATER } });
+  assert.equal((see(started(), closed("COMPLETED")) as Run).stage, "merged");
+  assert.equal((see(started(), closed("NOT_PLANNED")) as Event).type, "stop");
+});
+
+test("a pull request closed without merging needs the maintainer, once", () => {
+  const closed = facts({ pr: pull({ state: "CLOSED", closedAt: LATER }) });
+  const stopped = see(toReview().run, closed) as Run;
+  assert.equal(stopped.stage, NEEDS_YOU);
+  assert.equal(stopped.stoppedAt, "review");
+  assert.equal(see(stopped, closed), null);
+  assert.equal(see(transition(def, stopped, { type: "resume" }, DAY_AFTER).run, closed, DAY_AFTER), null);
+});
+
+test("failing checks at ready to merge go back to the implementer in Awa's name", () => {
+  const ready = walk(toReview().run, done({ must: 0 })).run;
+  const event = observe(def, ready, facts({ pr: pull({ failedAt: LATER }) }), LATER)!;
+  const { run, action } = transition(def, ready, event, LATER);
+  assert.equal(run.stage, "address");
+  assert.ok(action.type === "send" && action.from === "awa");
+  const prompt = stagePrompt(def, run, action.stage, action.note, action.from);
+  assert.match(prompt, /Pull request #40 has failing checks\. Fix them\./);
+  assert.doesNotMatch(prompt, /From the maintainer|Address the latest review's/);
+});
+
+test("an agent that failed or went quiet needs the maintainer, with what merged meanwhile", () => {
+  const building = walk(started(), done(), done(), { type: "approve" }).run;
+  const idle = { status: "idle", lastActiveAt: Date.parse(NOW) };
+  assert.equal(see(building, facts({ thread: idle })), null);
+  const quiet = see(building, facts({ thread: idle, mergedMentions: ["#228", "#230"] }), DAY_AFTER) as Run;
+  assert.equal(quiet.stage, NEEDS_YOU);
+  assert.match(quiet.history.at(-1)!.note, /stopped at Build without reporting, 24 hours ago\. .*#228, #230/);
+  assert.equal(see(building, facts({ thread: working }), DAY_AFTER), null);
+  assert.match((see(building, facts({ thread: { ...idle, status: "error" } })) as Run).history.at(-1)!.note, /thread failed at Build/);
+  assert.match((see(building, facts({ thread: null })) as Run).history.at(-1)!.note, /no agent thread/);
+  const gate = walk(started(), done(), done()).run;
+  assert.equal(see(gate, facts({ thread: null }), DAY_AFTER), null);
+});
+
+test("a merge just before the agent's report still counts", () => {
+  const address = walk(toReview().run, done({ must: 2 })).run;
+  const reported = transition(def, address, done(), "2026-11-14T06:02:00.000Z").run;
+  assert.equal(reported.stage, "review");
+  assert.equal((see(reported, facts({ pr: merged }), "2026-11-14T06:05:00.000Z") as Run).stage, "merged");
+});
+
+test("failing checks older than the maintainer's move do not undo it, and returns are capped", () => {
+  const failing = facts({ pr: pull({ failedAt: LATER }) });
+  const accepted = transition(def, toReview().run, { type: "move", to: "ready-to-merge" }, DAY_AFTER).run;
+  assert.equal(see(accepted, failing, DAY_AFTER), null);
+  let run = walk(toReview().run, done({ must: 0 })).run;
+  for (let i = 0; i < def.reviewRounds; i++) {
+    run = see(run, failing) as Run;
+    assert.equal(run.stage, "address");
+    run = walk(run, done(), done({ must: 0 })).run;
+  }
+  assert.equal((see(run, failing) as Run).stage, NEEDS_YOU);
+});
+
+test("a rerun replaces the failed check it repeats", () => {
+  const run = (conclusion: string, at: string) => ({ __typename: "CheckRun", name: "test", workflowName: "ci", status: "COMPLETED", conclusion, startedAt: at, completedAt: at });
+  assert.equal(failedAt([run("FAILURE", NOW), run("SUCCESS", LATER)]), null);
+  assert.equal(failedAt([{ ...run("FAILURE", NOW) }, { ...run("", ""), status: "QUEUED", startedAt: null }]), null);
+  assert.equal(checks([run("SUCCESS", LATER), run("FAILURE", NOW)]), "failing");
+  assert.equal(failedAt([run("SUCCESS", NOW), run("FAILURE", LATER)]), LATER);
+});
+
+test("a merge that also closes the issue still goes through the stages after it", () => {
+  const long = withRollout();
+  const both = facts({ pr: merged, issue: { state: "CLOSED", reason: "COMPLETED", closedAt: LATER } });
+  const at = "2026-11-14T06:05:00.000Z";
+  const run = transition(long, toReview().run, observe(long, toReview().run, both, at)!, at).run;
+  assert.equal(run.stage, "merged");
+  assert.equal(run.finishedAt, null);
+  assert.equal(observe(long, run, both, at), null);
+  assert.equal(observe(long, { ...run, history: [...run.history, { stage: "rolling-out", at, note: "" }], stage: "rolling-out" }, both, at), null);
+});
+
+test("an earlier slice's merge does not finish the run while the next slice's pull request opens", () => {
+  const building = transition(def, toReview().run, { type: "move", to: "build" }, NOW).run;
+  const opening = transition(def, building, done(), "2026-11-14T07:00:00.000Z").run;
+  assert.equal(opening.stage, "pull-request");
+  assert.equal(opening.pr, 40);
+  assert.match(stagePrompt(def, opening, stage(def, "pull-request")!, ""), /--pr <number>/);
+  assert.equal(see(opening, facts({ pr: merged }), "2026-11-14T07:05:00.000Z"), null);
+});
+
+function withRollout() {
+  const open = JSON.parse(JSON.stringify(def));
+  for (const s of open.stages) {
+    if (s.id === "merged") Object.assign(s, { kind: "work", actor: "implementer" });
+    if (s.id === "monitoring" || s.id === "rolling-out") s.enabled = true;
+  }
+  return parseLifecycle(JSON.stringify(open));
+}
+
+test("without an end stage, the last stage's report finishes the run and it is left alone", () => {
+  const long = withRollout();
+  const monitoring = transition(long, toReview().run, { type: "move", to: "monitoring" }, NOW).run;
+  const finished = transition(long, monitoring, done(), NOW).run;
+  assert.equal(finished.finishedAt, NOW);
+  assert.equal(observe(long, finished, facts({ thread: null }), DAY_AFTER), null);
+  assert.equal(transition(long, finished, { type: "move", to: "build" }, NOW).run.finishedAt, null);
+  const closed = observe(long, monitoring, facts({ issue: { state: "CLOSED", reason: "COMPLETED", closedAt: LATER } }), LATER)!;
+  assert.equal(transition(long, monitoring, closed, LATER).run.finishedAt, LATER);
 });

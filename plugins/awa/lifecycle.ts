@@ -55,6 +55,7 @@ export interface Entry {
   stage: string;
   at: string;
   note: string;
+  by?: "you" | "awa";
 }
 
 export interface Run {
@@ -71,6 +72,8 @@ export interface Run {
   implementer: string | null;
   reviewer: string | null;
   stageStartedAt: string;
+  /** Set when the last stage finishes and the lifecycle has no end stage. */
+  finishedAt?: string | null;
   history: Entry[];
 }
 
@@ -82,9 +85,10 @@ export type Event =
   | { type: "merged" }
   | { type: "resume"; to?: string; note?: string }
   | { type: "move"; to: string; note?: string; newReviewer?: boolean }
+  | { type: "observed"; to: string; note: string; finished?: true }
   | { type: "stop"; note?: string };
 
-export type Action = { type: "send"; actor: "implementer" | "reviewer"; stage: Stage; note: string } | { type: "wait"; stage: Stage | null; why: string } | { type: "finished" };
+export type Action = { type: "send"; actor: "implementer" | "reviewer"; stage: Stage; note: string; from?: "awa" } | { type: "wait"; stage: Stage | null; why: string } | { type: "finished" };
 
 export function stage(def: Lifecycle, id: string): Stage | null {
   return def.stages.find((s) => s.id === id) ?? null;
@@ -126,8 +130,8 @@ function enter(run: Run, s: Stage, note: string): Action {
   return { type: "send", actor: s.kind === "review" ? "reviewer" : (s.actor as "implementer" | "reviewer"), stage: s, note };
 }
 
-function move(run: Run, to: string, now: string, note: string): Run {
-  return { ...run, stage: to, stoppedAt: to === NEEDS_YOU ? run.stage : null, stageStartedAt: now, history: [...run.history, { stage: to, at: now, note }] };
+function move(run: Run, to: string, now: string, note: string, by?: Entry["by"]): Run {
+  return { ...run, finishedAt: null, stage: to, stoppedAt: to === NEEDS_YOU ? run.stage : null, stageStartedAt: now, history: [...run.history, { stage: to, at: now, note, ...(by === undefined ? {} : { by }) }] };
 }
 
 export function authorize(def: Lifecycle, run: Run, event: Event, threadId: string | undefined): void {
@@ -158,8 +162,17 @@ export function transition(def: Lifecycle, run: Run, event: Event, now: string):
     const base = event.newReviewer === true ? { ...run, reviewer: null } : run;
     const reset = to.kind === "review" || to.kind === "address" ? { ...base, round: 0 } : base;
     const note = event.note?.trim() ?? "";
-    const next = move(reset, to.id, now, note === "" ? "Moved by you" : `Moved by you: ${note}`);
+    const next = move(reset, to.id, now, note === "" ? "Moved by you" : `Moved by you: ${note}`, "you");
     return { run: next, action: enter(next, to, note) };
+  }
+  if (event.type === "observed") {
+    if (event.to === NEEDS_YOU) return { run: move(run, NEEDS_YOU, now, event.note, "awa"), action: { type: "wait", stage: null, why: event.note } };
+    const to = stage(def, event.to);
+    if (to === null || !to.enabled) throw new Error(`There is no stage "${event.to}" to move to`);
+    const next = move(to.kind === "address" ? { ...run, round: 0 } : run, to.id, now, event.note, "awa");
+    if (event.finished === true) return { run: { ...next, finishedAt: now }, action: { type: "finished" } };
+    const action = enter(next, to, event.note);
+    return { run: next, action: action.type === "send" ? { ...action, from: "awa" } : action };
   }
   if ((event.type === "done" || event.type === "blocked") && event.stage !== undefined && event.stage !== run.stage) {
     throw new Error(`${run.ref} is no longer at ${stageName(def, event.stage)}; it is at ${stageName(def, run.stage)}, so this report is out of date`);
@@ -169,13 +182,13 @@ export function transition(def: Lifecycle, run: Run, event: Event, now: string):
     const to = stage(def, event.to ?? run.stoppedAt ?? "");
     if (to === null || !to.enabled) throw new Error(`There is no stage "${event.to ?? run.stoppedAt}" to resume at`);
     const reset = to.kind === "review" || to.kind === "address" ? { ...run, round: 0 } : run;
-    const next = move(reset, to.id, now, event.note ?? "Resumed");
+    const next = move(reset, to.id, now, event.note ?? "Resumed", "you");
     return { run: next, action: enter(next, to, event.note ?? "") };
   }
   const current = stage(def, run.stage);
   if (current === null) throw new Error(`${run.ref} is at "${run.stage}", which ${LIFECYCLE_FILE} no longer has; resume it at another stage`);
   if (event.type === "resume") throw new Error(`${run.ref} is not waiting for you`);
-  if (current.kind === "end") throw new Error(`${run.ref} is finished; move it to another stage to go on`);
+  if (current.kind === "end" || isFinished(def, run)) throw new Error(`${run.ref} is finished; move it to another stage to go on`);
   if (event.type === "blocked") {
     const next = move(run, NEEDS_YOU, now, `Blocked at ${current.name}: ${event.note}`);
     return { run: next, action: { type: "wait", stage: null, why: `is blocked at ${current.name}: ${event.note}` } };
@@ -185,7 +198,7 @@ export function transition(def: Lifecycle, run: Run, event: Event, now: string):
     if (event.type === "send-back") {
       const back = stage(def, current.sendBackTo ?? "") ?? reviewPair(def)?.address ?? null;
       if (back === null) throw new Error(`${current.name} has nowhere to send back to`);
-      const next = move(run, back.id, now, `Sent back: ${event.note}`);
+      const next = move(run, back.id, now, `Sent back: ${event.note}`, "you");
       return { run: next, action: enter(next, back, event.note) };
     }
     if (current.requires === "merged" ? event.type !== "merged" : event.type !== "approve") {
@@ -228,17 +241,133 @@ export function transition(def: Lifecycle, run: Run, event: Event, now: string):
   const to = after(def, current.id);
   if (to === null) {
     const next = move(withPr, current.id, now, note);
-    return { run: next, action: { type: "finished" } };
+    return { run: { ...next, finishedAt: now }, action: { type: "finished" } };
   }
-  const next = move(withPr, to.id, now, note || (event.type === "merged" ? "Merged" : event.type === "approve" ? "Approved" : "Done"));
+  const next = move(withPr, to.id, now, note || (event.type === "merged" ? "Merged" : event.type === "approve" ? "Approved" : "Done"), event.type === "approve" ? "you" : undefined);
   return { run: next, action: enter(next, to, event.type === "approve" ? (event.note ?? "") : "") };
+}
+
+const HOUR = 3_600_000;
+export const QUIET_AFTER = 6 * HOUR;
+export const FAILED_AFTER = HOUR / 2;
+
+export interface Facts {
+  issue: { state: string; reason: string | null; closedAt: string | null };
+  pr: { state: string; mergedAt: string | null; closedAt: string | null; failedAt: string | null } | null;
+  thread: { status: string; lastActiveAt: number } | null;
+  mergedMentions: string[];
+}
+
+export function isFinished(def: Lifecycle, run: Run): boolean {
+  return stage(def, run.stage)?.kind === "end" || (run.finishedAt ?? null) !== null;
+}
+
+function enteredAt(run: Run, id: string): number {
+  return Date.parse(run.history.filter((e) => e.stage === id).at(-1)?.at ?? run.stageStartedAt);
+}
+
+/** The history since the maintainer last acted on the run, or since it began. */
+function sinceYou(run: Run): Entry[] {
+  return run.history.slice(Math.max(0, run.history.map((e) => e.by).lastIndexOf("you")));
+}
+
+export function workingThread(def: Lifecycle, run: Run): { threadId: string | null } | null {
+  const current = stage(def, run.stage);
+  if (current === null || current.kind === "gate" || current.kind === "end") return null;
+  return { threadId: current.kind === "review" || current.actor === "reviewer" ? run.reviewer : run.implementer };
+}
+
+export function silence(def: Lifecycle, run: Run, thread: Facts["thread"], now: string): string | null {
+  if (workingThread(def, run) === null) return null;
+  const name = stageName(def, run.stage);
+  const quietFor = Date.parse(now) - Math.max(thread?.lastActiveAt ?? 0, Date.parse(run.stageStartedAt));
+  if (thread === null) return quietFor >= FAILED_AFTER ? `${name} has no agent thread working on it` : null;
+  if (thread.status === "error") return quietFor >= FAILED_AFTER ? `The agent's thread failed at ${name}` : null;
+  if (thread.status !== "idle" || quietFor < QUIET_AFTER) return null;
+  return `The agent stopped at ${name} without reporting, ${Math.floor(quietFor / HOUR)} hours ago`;
+}
+
+/**
+ * What GitHub and bb say happened that the run does not know yet, as the event that catches it up.
+ * Only facts newer than the maintainer's last action count, so a move or resume is never undone by an older one.
+ */
+export function observe(def: Lifecycle, run: Run, facts: Facts, now: string): Event | null {
+  const list = enabled(def);
+  const at = run.stage === NEEDS_YOU ? run.stoppedAt : run.stage;
+  const current = stage(def, at ?? "");
+  if (current === null || isFinished(def, run)) return null;
+  const recent = sinceYou(run);
+  const since = Date.parse(recent[0]?.at ?? run.stageStartedAt);
+  const fresh = (time: string | null) => time !== null && Date.parse(time) >= since;
+  const { pr, issue } = facts;
+
+  const mergeGate = list.find((s) => s.requires === "merged");
+  const afterMerge = mergeGate === undefined ? null : after(def, mergeGate.id);
+  if (pr?.state === "MERGED" && mergeGate !== undefined && afterMerge !== null) {
+    if (current.id === mergeGate.id && mergedDuring(run, pr)) {
+      return run.stage === NEEDS_YOU ? { type: "observed", to: afterMerge.id, note: `Pull request #${run.pr} was merged` } : { type: "merged" };
+    }
+    const opened = list.findIndex((s) => s.requires === "pull-request");
+    const position = list.indexOf(current);
+    // At the pull request stage the run may still hold an earlier slice's pull request, merged before this one opens.
+    const counts = fresh(pr.mergedAt) && (position > opened || Date.parse(pr.mergedAt!) >= enteredAt(run, current.id));
+    if (opened >= 0 && position >= opened && position < list.indexOf(mergeGate) && counts) {
+      return { type: "observed", to: afterMerge.id, note: `Pull request #${run.pr} was merged during ${current.name}, before that stage finished; check for anything left open there` };
+    }
+  }
+
+  // A merge often closes the issue too; past the merge, only a later close says the work is over.
+  const pastMerge = mergeGate === undefined ? undefined : recent.find((e) => list.findIndex((s) => s.id === e.stage) > list.indexOf(mergeGate));
+  if (issue.state === "CLOSED" && fresh(issue.closedAt) && (pastMerge === undefined || Date.parse(issue.closedAt!) >= Date.parse(pastMerge.at))) {
+    const last = list.filter((s) => s.kind === "end").at(-1) ?? list[list.length - 1];
+    if (issue.reason === "NOT_PLANNED" || issue.reason === "DUPLICATE") return { type: "stop", note: "The issue was closed on GitHub" };
+    return { type: "observed", to: last.id, note: `The issue was closed as completed during ${current.name}`, finished: true };
+  }
+
+  if (run.stage === NEEDS_YOU) return null;
+  if (pr?.state === "CLOSED" && fresh(pr.closedAt)) {
+    return { type: "observed", to: NEEDS_YOU, note: `Pull request #${run.pr} was closed without merging during ${current.name}` };
+  }
+  if (pr?.state === "OPEN" && current.id === mergeGate?.id && fresh(pr.failedAt)) {
+    const address = reviewPair(def)?.address.id;
+    const returns = recent.filter((e) => e.by === "awa" && e.stage === address).length;
+    if (address === undefined || returns >= def.reviewRounds) return { type: "observed", to: NEEDS_YOU, note: `Pull request #${run.pr} still has failing checks` };
+    return { type: "observed", to: address, note: `Pull request #${run.pr} has failing checks. Fix them.` };
+  }
+  const silent = silence(def, run, facts.thread, now);
+  if (silent === null) return null;
+  const mentions = facts.mergedMentions.slice(-5).join(", ");
+  return { type: "observed", to: NEEDS_YOU, note: mentions === "" ? silent : `${silent}. Merged since then and mentioning this issue: ${mentions}` };
 }
 
 export interface Rollup {
   __typename?: string;
+  name?: string | null;
+  workflowName?: string | null;
+  context?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
   status?: string | null;
   conclusion?: string | null;
   state?: string | null;
+}
+
+/** The newest run of each check, an unfinished one first; GitHub also lists the ones a rerun replaced. */
+function latest(rollup: Rollup[]): Rollup[] {
+  const newest = new Map<string, Rollup>();
+  rollup.forEach((c, i) => {
+    const name = c.context ?? c.name;
+    const key = name === undefined || name === null ? `unnamed ${i}` : `${c.workflowName ?? ""}/${name}`;
+    const known = newest.get(key);
+    if (known === undefined || checks([c]) === "pending" || (checks([known]) !== "pending" && (c.startedAt ?? "") >= (known.startedAt ?? ""))) newest.set(key, c);
+  });
+  return [...newest.values()];
+}
+
+/** When the pull request's checks last failed, or null when each failure has a newer run. Stricter than checks(), since it wakes an agent. */
+export function failedAt(rollup: Rollup[]): string | null {
+  const times = latest(rollup).flatMap((c) => (checks([c]) === "failing" ? [c.completedAt ?? c.startedAt ?? ""] : []));
+  return times.filter((t) => t !== "").sort().at(-1) ?? null;
 }
 
 export function checks(rollup: Rollup[]): "passing" | "pending" | "failing" {
@@ -258,17 +387,18 @@ export function checks(rollup: Rollup[]): "passing" | "pending" | "failing" {
   return pending ? "pending" : "passing";
 }
 
-export function stagePrompt(def: Lifecycle, run: Run, s: Stage, note: string): string {
+export function stagePrompt(def: Lifecycle, run: Run, s: Stage, note: string, from?: "awa"): string {
   const list = enabled(def);
   const position = list.findIndex((x) => x.id === s.id) + 1;
   const lines = [`Lifecycle of ${run.ref}: ${run.title}`, `Stage ${position} of ${list.length}: ${s.name}`, ""];
   if (s.instructions !== "") lines.push(s.instructions, "");
   if (run.pr !== null) lines.push(`Its pull request is #${run.pr}: gh pr view ${run.pr} -R ${run.repo} --comments`);
   if (s.kind === "review") lines.push(`This is review round ${run.round + 1} of at most ${def.reviewRounds}.`);
-  if (s.kind === "address") lines.push(run.round > 0 ? `Address the findings of review round ${run.round}${note === "" ? "" : ` (${note})`}.` : "Address the latest review's findings.");
-  if (note !== "" && (s.kind !== "address" || run.round === 0)) lines.push(`From the maintainer: ${note}`);
+  if (from === "awa") lines.push(note);
+  else if (s.kind === "address") lines.push(run.round > 0 ? `Address the findings of review round ${run.round}${note === "" ? "" : ` (${note})`}.` : "Address the latest review's findings.");
+  if (from !== "awa" && note !== "" && (s.kind !== "address" || run.round === 0)) lines.push(`From the maintainer: ${note}`);
   const needsPr = s.requires === "pull-request" || s.kind === "review" || s.kind === "address";
-  const flags = [` --stage ${s.id}`, needsPr && run.pr === null ? " --pr <number>" : "", s.kind === "review" ? " --must <open must findings>" : ""].join("");
+  const flags = [` --stage ${s.id}`, s.requires === "pull-request" || (needsPr && run.pr === null) ? " --pr <number>" : "", s.kind === "review" ? " --must <open must findings>" : ""].join("");
   lines.push(
     "",
     "When this stage is finished, report it, and the lifecycle hands on the next one:",
